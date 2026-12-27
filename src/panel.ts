@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import * as fs from "fs";
 import * as path from "path";
+import * as crypto from "crypto";
 import { DeployConfig, configExists, loadConfig, saveConfig, validateTargets, ensureGitignored } from "./config";
 import * as ftp from "basic-ftp";
 import { setCredentials, setEnvSecret, getCredentials, getEnvSecret, getLoginStatus } from "./secrets";
@@ -19,7 +20,7 @@ type TargetEnvSecrets = Record<string, Record<string, string>>;
 
 type InMsg =
   | { type: "ready" }
-  | { type: "draft"; config: DeployConfig | null }
+  | { type: "draft"; config: DeployConfig | null; base?: string }
   | { type: "openInEditor"; targetId?: string; addTarget?: boolean }
   | { type: "openHelp" }
   | { type: "updateCredentials"; account: string }
@@ -51,6 +52,8 @@ type InMsg =
   | { type: "backup" }
   | { type: "openConfigJson" }
   | { type: "setupAgentSkill" }
+  | { type: "exportSetup" }
+  | { type: "importSetup" }
   | { type: "scanRemoteStructure" }
   | { type: "detect"; index: number; cwd: string }
   | { type: "listDirs"; forPath: string }
@@ -121,6 +124,8 @@ function ensureManifestGitignored(workspaceRoot: string): void {
 
 /** workspaceState key for unsaved configuration edits, so they survive the tab being closed or VS Code reloading. Never holds secrets — those are only entered via native password input boxes. */
 const DRAFT_KEY = "ftpilot.draft";
+/** `base` = JSON.stringify of the config.json the edits started from. */
+type StoredDraft = { config: DeployConfig; base: string };
 
 export class FtpilotPanel implements vscode.WebviewViewProvider {
   public static readonly viewType = "ftpilotPanel";
@@ -257,7 +262,7 @@ export class FtpilotPanel implements vscode.WebviewViewProvider {
       }
     }
     // The draft can name targets/ftpUsers not saved yet; include them in the secret-status lookup.
-    const draft = this.getDraft();
+    const draft = await this.takeDraft(config);
     const meta = await this.buildMeta(root, draft ? { ...(config ?? draft), targets: [...(config?.targets ?? []), ...draft.targets] } : config);
     this.post({ type: "init", workspaceOpen: true, config, draft, meta });
   }
@@ -325,8 +330,18 @@ export class FtpilotPanel implements vscode.WebviewViewProvider {
     }
   }
 
-  private getDraft(): DeployConfig | undefined {
-    return this.context.workspaceState.get<DeployConfig>(DRAFT_KEY);
+  /**
+   * The unsaved edits, but only while config.json is unchanged since they began. A draft is a whole
+   * config snapshot, so restoring it over a file changed meanwhile (an agent or hand edit adding a
+   * target) would silently drop those changes on the next Save.
+   */
+  private async takeDraft(config: DeployConfig | undefined): Promise<DeployConfig | undefined> {
+    const stored = this.context.workspaceState.get<StoredDraft | DeployConfig>(DRAFT_KEY);
+    if (!stored) return undefined;
+    if ("base" in stored && stored.base === JSON.stringify(config ?? null)) return stored.config;
+    await this.context.workspaceState.update(DRAFT_KEY, undefined);
+    this.reportStatus("config.json changed outside this panel, so the panel's unsaved edits were discarded. Re-apply them if still needed.", "error");
+    return undefined;
   }
 
   private async handleMessage(msg: InMsg, from: vscode.Webview): Promise<void> {
@@ -425,6 +440,14 @@ export class FtpilotPanel implements vscode.WebviewViewProvider {
         await vscode.commands.executeCommand("ftpilot.openHelp");
         return;
 
+      case "exportSetup":
+        await vscode.commands.executeCommand("ftpilot.exportSetup");
+        return;
+
+      case "importSetup":
+        await vscode.commands.executeCommand("ftpilot.importSetup");
+        return;
+
       case "setupAgentSkill":
         await vscode.commands.executeCommand("ftpilot.setupAgentSkill");
         this.postInit();
@@ -492,7 +515,7 @@ export class FtpilotPanel implements vscode.WebviewViewProvider {
         return;
 
       case "draft":
-        await this.context.workspaceState.update(DRAFT_KEY, msg.config ?? undefined);
+        await this.context.workspaceState.update(DRAFT_KEY, msg.config ? { config: msg.config, base: msg.base ?? "" } : undefined);
         this.post({ type: "draft", config: msg.config }, from);
         return;
 
@@ -558,6 +581,8 @@ export class FtpilotPanel implements vscode.WebviewViewProvider {
           return;
         }
         try {
+          // Clear first: the config.json watcher can refresh mid-save and must not find a draft older than the file.
+          await this.context.workspaceState.update(DRAFT_KEY, undefined);
           saveConfig(root, msg.config);
           ensureManifestGitignored(root);
           if (msg.defaultUser && msg.defaultPassword) {
@@ -582,7 +607,6 @@ export class FtpilotPanel implements vscode.WebviewViewProvider {
               }
             }
           }
-          await this.context.workspaceState.update(DRAFT_KEY, undefined);
           reply({ type: "saved" });
           this.postInit();
         } catch (err) {
@@ -620,10 +644,8 @@ export class FtpilotPanel implements vscode.WebviewViewProvider {
 }
 
 function getNonce(): string {
-  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  let text = "";
-  for (let i = 0; i < 32; i++) text += chars.charAt(Math.floor(Math.random() * chars.length));
-  return text;
+  // Cryptographically random so a CSP nonce can never be guessed/replayed.
+  return crypto.randomBytes(24).toString("base64");
 }
 
 function renderHtml(inEditor: boolean, webview: vscode.Webview, codiconCss: vscode.Uri): string {
@@ -823,7 +845,7 @@ const CSS = `
   .cfg-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 8px 12px 0; }
   .cfg-header h1 { font-size: 18px; font-weight: 600; margin: 0; }
   .cfg-header .hint { margin: 2px 0 0; }
-  .cfg-links { display: flex; gap: 14px; font-size: 12px; padding-top: 4px; }
+  .cfg-links { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; padding-top: 4px; }
   .cfg-links button.link { display: inline-flex; align-items: center; gap: 4px; }
   .cred-row { display: grid; grid-template-columns: 16px minmax(0, 1fr) minmax(0, 1fr) auto; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; }
   .cred-row > .codicon { color: var(--vscode-descriptionForeground); }
@@ -889,7 +911,7 @@ function scheduleDraft() {
     const s = JSON.stringify(cfg);
     if (!cfg || s === lastSentDraft) return;
     lastSentDraft = s;
-    post({ type: "draft", config: s === baseline ? null : cfg });
+    post({ type: "draft", config: s === baseline ? null : cfg, base: JSON.stringify(saved) });
   }, 300);
 }
 document.addEventListener("input", scheduleDraft);
@@ -1659,12 +1681,20 @@ function renderConfig(root) {
     el("div", { class: "cfg-links" }, [
       link("Quick reference", () => post({ type: "openHelp" }), "question"),
       link("Open config.json", () => post({ type: "openConfigJson" }), "json"),
+      link("Export setup", () => post({ type: "exportSetup" }), "export"),
+      link("Import setup", () => post({ type: "importSetup" }), "cloud-download"),
     ]),
   ]));
   if (isDirty()) {
     root.appendChild(notice("warn", "warning", ["Unsaved changes (kept until you save)"], [
       link("Discard", () => { cfg = JSON.parse(baseline); render(); }),
       link("Save", () => { view = "confirmSave"; render(); }),
+    ]));
+  }
+  // A colleague's first run: importing a setup file beats retyping host, targets and password.
+  if (!saved) {
+    root.appendChild(notice("info", "cloud-download", ["Got a setup file from a colleague? Import it instead of filling this in."], [
+      link("Import Setup File", () => post({ type: "importSetup" })),
     ]));
   }
   const agn = agentSkillNotice();

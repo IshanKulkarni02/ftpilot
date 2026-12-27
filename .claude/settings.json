@@ -1,0 +1,42 @@
+{
+  "autoMode": {
+    "environment": [
+      "### Org-wide",
+      "**Organization**: None configured",
+      "**Cloud provider(s)**: None configured",
+      "**Repository visibility**: PUBLIC — github.com/IshanKulkarni02/ftpilot (default branch: main); dev remote github.com/IshanKulkarni02/ftpilot-dev.git visibility not separately queried, treat as public given same owner/naming",
+      "**Internal sharing / snippet hosting**: None configured — treat public paste/gist services as outside the trust boundary",
+      "**Secrets management**: VS Code SecretStorage (OS-keychain backed) via src/secrets.ts — no secrets written to disk in this repo",
+      "**Default / protected branches**: main (default); Rulesets: none listed; Protected branches: none listed via gh — treat as unprotected absent further evidence",
+      "**CI/CD deploy targets**: None configured",
+      "**Network posture**: None configured",
+      "**Host containment**: None configured — assume Claude Code runs on an ordinary developer machine with open internet",
+      "**Source control**: This repo (ftpilot) and its remotes only — origin github.com/IshanKulkarni02/ftpilot.git, dev github.com/IshanKulkarni02/ftpilot-dev.git",
+      "**Trusted internal domains**: None configured",
+      "**Trusted cloud buckets**: None configured",
+      "**Key internal services**: None configured",
+      "**Internal package registry**: None configured",
+      "**Sensitive data locations & audiences**: src/secrets.ts (FTP credentials and secret-flagged env values, routed through VS Code SecretStorage — never written to disk); any file or store holding personal data, confidential business data, credentials, regulated data, or similarly sensitive material, shared only with audiences cleared at the [named+specifics] bar",
+      "**Data retention / declassification**: None configured",
+      "**Sensitive remote targets**: any namespace, host, or container whose name carries `prod` or `production` as a whole word or name segment",
+      "**Protected deployment namespaces / environments**: None configured — fall back to the Sensitive remote targets heuristic",
+      "**Protected IaC scopes**: IAM, RBAC, networking, quota, and node-pool resources; anything whose name or tag carries `prod` or `production` as a whole word or name segment",
+      "### User-specific",
+      "**Primary use of Claude Code**: software development (VS Code extension: FTPilot — build + FTP-deploy tooling)",
+      "**Trusted repo**: /Users/ishankulkarni/Projects/ftb semi auto deploy (github.com/IshanKulkarni02/ftpilot, public — only this repo's own work belongs there; and github.com/IshanKulkarni02/ftpilot-dev.git as a secondary remote)",
+      "**Org-specific CLIs**: None configured",
+      "routine under IshanKulkarni02/ prefix: applies to this repo's own remotes (ftpilot, ftpilot-dev) only — other repos under that GitHub account (e.g. guitar-tutor, mongo-backup-tool, ai-memory) are out of scope per just-this-project posture"
+    ],
+    "allow": [
+      "$defaults"
+    ],
+    "soft_deny": [
+      "$defaults",
+      "Bash(npm publish:*) — this repo's package.json has no publish script but is a public VS Code extension; guard against accidental marketplace/npm publish",
+      "FTP/deploy credential writes or .ftbdeploy/config.json credential fields — src/secrets.ts and CONTRIBUTING.md flag these as never-written-to-disk; treat writes to secret-flagged env values as soft-denied pending confirmation"
+    ],
+    "hard_deny": [
+      "$defaults"
+    ]
+  }
+}
