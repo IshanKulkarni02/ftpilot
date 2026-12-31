@@ -82,9 +82,12 @@ export function detectEnvKeys(cwd: string): string[] {
   let raw: string | undefined;
   for (const name of candidates) {
     const p = path.join(cwd, name);
-    if (fs.existsSync(p)) {
+    if (!fs.existsSync(p)) continue;
+    try {
       raw = fs.readFileSync(p, "utf8");
       break;
+    } catch {
+      // unreadable (permissions, or a directory of this name) — try the next candidate
     }
   }
   if (!raw) return [];
@@ -103,6 +106,58 @@ export function detectEnvKeys(cwd: string): string[] {
     }
   }
   return keys;
+}
+
+const MONOREPO_CONTAINERS = ["apps", "packages"];
+const COMMON_SINGLE_APP_DIRS = ["client", "frontend", "web", "app"];
+const MAX_CANDIDATES = 8;
+
+/**
+ * Workspace-relative folders worth running detectProject on: the repo root itself (if it has a
+ * package.json), one level into common monorepo containers (apps/*, packages/*), and a few
+ * common single-frontend folder names. Used by "FTPilot: Setup" to propose targets without the
+ * user hand-picking folders first. Capped so a huge monorepo doesn't turn into a long scan.
+ */
+export function findProjectCandidates(workspaceRoot: string): string[] {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const add = (rel: string) => {
+    if (seen.has(rel) || candidates.length >= MAX_CANDIDATES) return;
+    seen.add(rel);
+    candidates.push(rel);
+  };
+
+  if (fs.existsSync(path.join(workspaceRoot, "package.json"))) add(".");
+
+  // Sorted (readdirSync order isn't guaranteed, so an unsorted cap would pick a different subset
+  // per machine/filesystem) and round-robinned across containers so a large "apps" doesn't starve
+  // a small "packages" under MAX_CANDIDATES.
+  const perContainer: string[][] = MONOREPO_CONTAINERS.map((container) => {
+    const dir = path.join(workspaceRoot, container);
+    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return [];
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    return entries
+      .filter((entry) => entry.isDirectory() && fs.existsSync(path.join(dir, entry.name, "package.json")))
+      .map((entry) => entry.name)
+      .sort((a, b) => a.localeCompare(b))
+      .map((name) => `${container}/${name}`);
+  });
+  for (let i = 0; candidates.length < MAX_CANDIDATES && perContainer.some((list) => i < list.length); i++) {
+    for (const list of perContainer) {
+      if (i < list.length) add(list[i]);
+    }
+  }
+
+  for (const name of COMMON_SINGLE_APP_DIRS) {
+    if (fs.existsSync(path.join(workspaceRoot, name, "package.json"))) add(name);
+  }
+
+  return candidates;
 }
 
 const IGNORE_TOP_LEVEL = new Set(["node_modules", ".git", ".vscode", ".ftbdeploy"]);

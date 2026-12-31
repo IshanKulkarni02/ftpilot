@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import * as path from "path";
+import * as crypto from "crypto";
 import { DeployState } from "./progress";
 import { Metrics, FileRec } from "./metrics";
 import { gauge, timeSeries, lanes, sizeVsTime, timeHistogram, phaseTimeline, rates, percentile, CHART_CSS } from "./charts";
@@ -283,7 +284,7 @@ export class Dashboard implements vscode.Disposable, vscode.WebviewViewProvider 
   }
 
   private shell(webview: vscode.Webview, isSidebar: boolean): string {
-    const nonce = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+    const nonce = crypto.randomBytes(24).toString("base64"); // crypto-random CSP nonce (not Math.random)
     const codiconCss = webview.asWebviewUri(vscode.Uri.joinPath(this.codiconRoot(), "codicon.css"));
     const box = (id: string, title: string, wide = false) => `<section class="panel${wide ? " wide" : ""}"><h2>${title}</h2><div data-s="${id}"></div></section>`;
     const fullScreenBtn = isSidebar

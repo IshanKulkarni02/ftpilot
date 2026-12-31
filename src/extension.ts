@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import * as fs from "fs";
 import * as path from "path";
+import * as crypto from "crypto";
 import { runDeploy, cancelDeploy, runRollback } from "./deploy";
 import { listSnapshots, rollbackableId } from "./rollback";
 import { DeployState } from "./progress";
@@ -9,17 +10,166 @@ import { Metrics } from "./metrics";
 import { runBackup } from "./backup";
 import { setCredentials, getCredentials } from "./secrets";
 import { ensureAuthorized, setAppPassword, clearAppPassword, hasAppPassword, lockNow, configureAppLock, maybeShowFirstRunPrompt } from "./auth";
-import { configPath, configExists, loadConfig, remoteTreePath, ensureGitignored } from "./config";
+import { configPath, configExists, loadConfig, saveConfig, DEFAULT_CONFIG, DeployConfig, DeployTarget, remoteTreePath, ensureGitignored, scanRequestPath, scanResultPath } from "./config";
 import { FtpilotPanel } from "./panel";
 import { setupAgentSkill, isAgentSkillUpToDate, agentSkillFilesExist, SKILL_RELATIVE_PATH, AGENTS_DOC_RELATIVE_PATH } from "./agentSkill";
+import { detectProject, findProjectCandidates } from "./detect";
+import { exportSetup, importSetup } from "./share";
 import * as ftpClient from "./ftpClient";
 
 let output: vscode.OutputChannel;
 let statusBar: vscode.StatusBarItem;
 let panel: FtpilotPanel;
+let setupRunning = false; // guards ftpilot.setup against overlapping invocations racing on saveConfig
 
 function getWorkspaceRoot(): string | undefined {
   return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+}
+
+/** Folder *names* only, never file contents or anything outside the FTP account(s) already saved for this project. Shared by "Scan Server Folder Structure" and "FTPilot: Setup". */
+async function scanServerStructure(
+  context: vscode.ExtensionContext,
+  root: string,
+  config: DeployConfig
+): Promise<{ scanned: Record<string, { dirs: string[] }>; problems: string[] }> {
+  const accounts = ["default", ...new Set(config.targets.map((t) => t.ftpUser).filter((u): u is string => !!u))];
+  const scanned: Record<string, { dirs: string[] }> = {};
+  const problems: string[] = [];
+  await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: "FTPilot: scanning server folder structure…" },
+    async () => {
+      for (const account of accounts) {
+        const creds = await getCredentials(context, root, account);
+        if (!creds) {
+          problems.push(`${account}: no saved credentials, skipped`);
+          continue;
+        }
+        let client: Awaited<ReturnType<typeof ftpClient.connect>> | undefined;
+        try {
+          client = await ftpClient.connect(config, creds);
+          scanned[account] = { dirs: await ftpClient.listRemoteDirTree(client, "/") };
+        } catch (err) {
+          problems.push(`${account}: ${(err as Error).message}`);
+        } finally {
+          client?.close();
+        }
+      }
+    }
+  );
+  if (Object.keys(scanned).length) {
+    const outPath = remoteTreePath(root);
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(
+      outPath,
+      JSON.stringify({ scannedAt: new Date().toISOString(), host: config.host, accounts: scanned }, null, 2) + "\n",
+      "utf8"
+    );
+    // Reflects the live server layout at scan time and can go stale — not meant to be committed or shared.
+    ensureGitignored(root, ".ftbdeploy/remote-tree.json");
+  }
+  return { scanned, problems };
+}
+
+/**
+ * Handles a `.ftbdeploy/scan-request.json` dropped by a coding agent that has no VS Code command
+ * access. The extension is already running (onStartupFinished) whenever the workspace is open, so
+ * this is the one part of blocker #1 ("everything is Command-Palette-only") that's fixable without
+ * a full CLI: the agent asks via a file, the extension — which already holds the FTP credentials in
+ * SecretStorage — does the actual scan, and reports back via `scan-result.json`. Credentials still
+ * never leave the extension host.
+ */
+async function handleScanRequest(context: vscode.ExtensionContext, root: string): Promise<void> {
+  const reqPath = scanRequestPath(root);
+  const resultPath = scanResultPath(root);
+  const writeResult = (result: Record<string, unknown>) => {
+    fs.mkdirSync(path.dirname(resultPath), { recursive: true });
+    fs.writeFileSync(resultPath, JSON.stringify(result, null, 2) + "\n", "utf8");
+  };
+  // Consumed immediately so a second request while this one is mid-flight doesn't double-trigger,
+  // and so writeResult() below (a different file) can't be mistaken for a re-triggering edit.
+  try {
+    fs.rmSync(reqPath, { force: true });
+  } catch {
+    // Ignore — proceed with the scan regardless of whether cleanup succeeded.
+  }
+
+  let config;
+  try {
+    config = loadConfig(root, false);
+  } catch (err) {
+    writeResult({ status: "error", error: (err as Error).message });
+    return;
+  }
+  if (!config.host) {
+    writeResult({ status: "error", error: "FTP host isn't set yet — open the FTPilot panel and set it first, then request the scan again." });
+    return;
+  }
+  // `force` the prompt: this scan is triggered by a file an agent (or any other local process)
+  // dropped, not by a human action, so it must not ride a still-open auth-timeout window to use
+  // the saved FTP credentials silently.
+  if (!(await ensureAuthorized(context, "Scan the server's folder structure (requested by a coding agent)", true))) {
+    writeResult({ status: "error", error: "Authorization was declined or timed out." });
+    return;
+  }
+
+  const { scanned, problems } = await scanServerStructure(context, root, config);
+  if (!Object.keys(scanned).length) {
+    writeResult({ status: "error", error: `couldn't scan any account. ${problems.join(" ")}` });
+    return;
+  }
+  writeResult({ status: "done", scannedAt: new Date().toISOString(), accounts: Object.keys(scanned), problems });
+}
+
+function titleCaseFolderName(name: string): string {
+  const words = name.replace(/[-_]+/g, " ").trim().split(" ").filter(Boolean);
+  return words.length ? words.map((w) => w[0].toUpperCase() + w.slice(1)).join(" ") : name;
+}
+
+/** Matches detect.ts's own cwd normalization so a hand-edited "./apps/web" or "apps/web/" still lines up with a freshly detected "apps/web". */
+function normalizeCwd(cwd?: string): string {
+  return (cwd ?? "").replace(/^\.\/?/, "").replace(/\/+$/, "");
+}
+
+/** "apps/api" -> "Api (apps)" so same-named folders in different containers (apps/api, packages/api) don't produce two identically-named targets. */
+function labelForCandidate(root: string, cwd: string | undefined): string {
+  if (!cwd) return titleCaseFolderName(path.basename(root));
+  const parts = cwd.split("/");
+  const name = titleCaseFolderName(parts[parts.length - 1]);
+  return parts.length > 1 ? `${name} (${parts[0]})` : name;
+}
+
+/**
+ * Runs local project detection across the workspace (root + common monorepo/frontend folders)
+ * and creates a target for every candidate that doesn't already have one. Never touches an
+ * existing target's fields — a folder that already has a target (found or previously created) is
+ * left exactly as-is and reported as "skipped", so this command is safe to re-run without
+ * clobbering a manually-corrected buildCommand/localDir. Refreshing one target's detection is the
+ * per-target "Detect" button's job in the panel, done deliberately and reviewed before save.
+ */
+function proposeTargetsFromLocalDetection(root: string, config: DeployConfig): { created: string[]; skipped: string[] } {
+  const created: string[] = [];
+  const skipped: string[] = [];
+  for (const candidateRel of findProjectCandidates(root)) {
+    const det = detectProject(root, candidateRel);
+    if (!det.buildCommand && !det.localDir) continue;
+    const cwd = det.cwd || undefined;
+    const existing = config.targets.find((t) => normalizeCwd(t.cwd) === normalizeCwd(cwd));
+    if (existing) {
+      skipped.push(existing.name);
+      continue;
+    }
+    const target: DeployTarget = {
+      id: crypto.randomUUID(),
+      name: labelForCandidate(root, cwd),
+      cwd,
+      buildCommand: det.buildCommand,
+      localDir: det.localDir ?? "",
+      remoteDir: "",
+    };
+    config.targets.push(target);
+    created.push(target.name);
+  }
+  return { created, skipped };
 }
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -136,6 +286,27 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(watcher);
   context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => panel.refresh()));
 
+  // See handleScanRequest() — lets a coding agent ask for a server-structure scan by creating a
+  // file, since it has no other way to invoke "FTPilot: Scan Server Folder Structure".
+  const scanRequestWatcher = vscode.workspace.createFileSystemWatcher("**/.ftbdeploy/scan-request.json");
+  scanRequestWatcher.onDidCreate((uri) => {
+    const root = path.dirname(path.dirname(uri.fsPath)); // <root>/.ftbdeploy/scan-request.json
+    ensureGitignored(root, ".ftbdeploy/scan-request.json");
+    ensureGitignored(root, ".ftbdeploy/scan-result.json");
+    void handleScanRequest(context, root);
+  });
+  context.subscriptions.push(scanRequestWatcher);
+  // Covers a request file dropped while VS Code was closed — the watcher above only fires for
+  // creations that happen after it's registered.
+  {
+    const root = getWorkspaceRoot();
+    if (root && fs.existsSync(scanRequestPath(root))) {
+      ensureGitignored(root, ".ftbdeploy/scan-request.json");
+      ensureGitignored(root, ".ftbdeploy/scan-result.json");
+      void handleScanRequest(context, root);
+    }
+  }
+
   context.subscriptions.push(
     vscode.commands.registerCommand("ftpilot.deploy", async () => {
       const root = getWorkspaceRoot();
@@ -213,6 +384,24 @@ export function activate(context: vscode.ExtensionContext): void {
       await vscode.window.showTextDocument(doc);
     }),
 
+    vscode.commands.registerCommand("ftpilot.exportSetup", async () => {
+      const root = getWorkspaceRoot();
+      if (!root) {
+        void vscode.window.showErrorMessage("FTPilot: open a folder/workspace first.");
+        return;
+      }
+      await exportSetup(context, root);
+    }),
+
+    vscode.commands.registerCommand("ftpilot.importSetup", async (fileUri?: vscode.Uri) => {
+      const root = getWorkspaceRoot();
+      if (!root) {
+        void vscode.window.showErrorMessage("FTPilot: open a folder/workspace first.");
+        return;
+      }
+      if (await importSetup(context, root, fileUri)) panel.refresh();
+    }),
+
     vscode.commands.registerCommand("ftpilot.setupAgentSkill", async () => {
       const root = getWorkspaceRoot();
       if (!root) {
@@ -269,45 +458,11 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       if (!(await ensureAuthorized(context, "Scan the server's folder structure"))) return;
 
-      const accounts = ["default", ...new Set(config.targets.map((t) => t.ftpUser).filter((u): u is string => !!u))];
-      const scanned: Record<string, { dirs: string[] }> = {};
-      const problems: string[] = [];
-      await vscode.window.withProgress(
-        { location: vscode.ProgressLocation.Notification, title: "FTPilot: scanning server folder structure…" },
-        async () => {
-          for (const account of accounts) {
-            const creds = await getCredentials(context, root, account);
-            if (!creds) {
-              problems.push(`${account}: no saved credentials, skipped`);
-              continue;
-            }
-            let client: Awaited<ReturnType<typeof ftpClient.connect>> | undefined;
-            try {
-              client = await ftpClient.connect(config, creds);
-              scanned[account] = { dirs: await ftpClient.listRemoteDirTree(client, "/") };
-            } catch (err) {
-              problems.push(`${account}: ${(err as Error).message}`);
-            } finally {
-              client?.close();
-            }
-          }
-        }
-      );
-
+      const { scanned, problems } = await scanServerStructure(context, root, config);
       if (!Object.keys(scanned).length) {
         void vscode.window.showErrorMessage(`FTPilot: couldn't scan any account. ${problems.join(" ")}`);
         return;
       }
-
-      const outPath = remoteTreePath(root);
-      fs.mkdirSync(path.dirname(outPath), { recursive: true });
-      fs.writeFileSync(
-        outPath,
-        JSON.stringify({ scannedAt: new Date().toISOString(), host: config.host, accounts: scanned }, null, 2) + "\n",
-        "utf8"
-      );
-      // Reflects the live server layout at scan time and can go stale — not meant to be committed or shared.
-      ensureGitignored(root, ".ftbdeploy/remote-tree.json");
 
       const dirCount = Object.values(scanned).reduce((n, a) => n + a.dirs.length, 0);
       const summary =
@@ -315,8 +470,131 @@ export function activate(context: vscode.ExtensionContext): void {
         (problems.length ? ` (${problems.join("; ")})` : "") +
         ` Tell your coding agent to match it against your targets' remoteDir.`;
       void vscode.window.showInformationMessage(`FTPilot: ${summary}`, "Open remote-tree.json").then((c) => {
-        if (c) void vscode.workspace.openTextDocument(outPath).then((d) => vscode.window.showTextDocument(d));
+        if (c) void vscode.workspace.openTextDocument(remoteTreePath(root)).then((d) => vscode.window.showTextDocument(d));
       });
+    }),
+
+    // One command that does the whole first-run setup: detect the local project(s) and propose
+    // targets, capture FTP host/login if not already saved, scan the server so an AI agent can
+    // see its real folder structure, and write the AI agent skill — so a user only has to fill
+    // in remoteDir (and review names) instead of hand-building the config from scratch.
+    vscode.commands.registerCommand("ftpilot.setup", async () => {
+      const root = getWorkspaceRoot();
+      if (!root) {
+        void vscode.window.showErrorMessage("FTPilot: open a folder/workspace first.");
+        return;
+      }
+      if (setupRunning) {
+        void vscode.window.showWarningMessage("FTPilot: Setup is already running.");
+        return;
+      }
+      setupRunning = true;
+      try {
+        let config: DeployConfig;
+        if (configExists(root)) {
+          try {
+            config = loadConfig(root, false);
+          } catch (err) {
+            void vscode.window.showErrorMessage(`FTPilot: ${(err as Error).message}`);
+            return;
+          }
+        } else {
+          config = { ...DEFAULT_CONFIG, exclude: [...(DEFAULT_CONFIG.exclude ?? [])], targets: [] };
+        }
+
+        const { created, skipped } = proposeTargetsFromLocalDetection(root, config);
+        if (!created.length && !config.targets.length) {
+          void vscode.window.showWarningMessage(
+            "FTPilot: couldn't detect a buildable project (looked for package.json in this folder, apps/*, packages/*, client, frontend, web, app). Open the FTPilot panel to add a target manually."
+          );
+          return;
+        }
+
+        saveConfig(root, config);
+        ensureGitignored(root, ".ftbdeploy/manifest.json");
+
+        let skillNote: string;
+        if (isAgentSkillUpToDate(root)) {
+          skillNote = "AI agent skill already up to date.";
+        } else {
+          const overwrite = !agentSkillFilesExist(root);
+          const { results } = setupAgentSkill(root, overwrite);
+          const wrote = results.some((r) => r.action === "created" || r.action === "updated");
+          skillNote = wrote
+            ? "Wrote the AI agent deploy skill."
+            : `Left ${SKILL_RELATIVE_PATH} as-is (differs from FTPilot's version) — run "FTPilot: Set Up AI Agent Deploy Skill" to update it.`;
+        }
+
+        let scanNote: string;
+        if (!config.host) {
+          const host = await vscode.window.showInputBox({ prompt: "FTP host (e.g. ftp.example.com) — leave blank to skip the server scan for now", ignoreFocusOut: true });
+          if (host?.trim()) {
+            config.host = host.trim();
+            const portStr = await vscode.window.showInputBox({
+              prompt: "FTP port",
+              value: String(config.port || 21),
+              ignoreFocusOut: true,
+              validateInput: (v) => (/^\d+$/.test(v.trim()) ? undefined : "Enter a port number"),
+            });
+            if (portStr?.trim()) config.port = parseInt(portStr.trim(), 10);
+            const securePick = await vscode.window.showQuickPick(
+              [
+                { label: "FTPS (explicit TLS) — recommended", secure: true },
+                { label: "Plain FTP — no encryption", secure: false },
+              ],
+              { placeHolder: "Connection security", ignoreFocusOut: true }
+            );
+            if (securePick) config.secure = securePick.secure;
+            saveConfig(root, config);
+          }
+        }
+
+        if (!config.host) {
+          scanNote = "No FTP host set — skipped the server scan.";
+        } else if (!(await ensureAuthorized(context, "Save/verify this project's FTP login and scan the server"))) {
+          scanNote = "Authentication required — skipped the server scan.";
+        } else {
+          let creds = await getCredentials(context, root, "default");
+          if (!creds) {
+            const user = await vscode.window.showInputBox({ prompt: "FTP username", ignoreFocusOut: true });
+            const password = user ? await vscode.window.showInputBox({ prompt: "FTP password", password: true, ignoreFocusOut: true }) : undefined;
+            if (user && password) {
+              await setCredentials(context, root, "default", { user, password });
+              creds = { user, password };
+            }
+          }
+          if (!creds) {
+            scanNote = "No FTP login saved — skipped the server scan.";
+          } else {
+            const { scanned, problems } = await scanServerStructure(context, root, config);
+            const dirCount = Object.values(scanned).reduce((n, a) => n + a.dirs.length, 0);
+            scanNote = Object.keys(scanned).length
+              ? `Scanned the server: ${dirCount} folder(s) found.`
+              : `Couldn't scan the server (${problems.join("; ") || "connection failed"}).`;
+          }
+        }
+
+        panel.refresh();
+
+        const targetSummary = [
+          created.length ? `created ${created.join(", ")}` : "",
+          skipped.length ? `${skipped.length} folder(s) already had a target, left unchanged` : "",
+        ].filter(Boolean).join("; ");
+        const remoteDirNote = config.targets.some((t) => !t.remoteDir?.trim())
+          ? " remoteDir still needs setting — say \"ready to deploy\" to your AI coding assistant, or set it in the panel."
+          : "";
+
+        void vscode.window
+          .showInformationMessage(
+            `FTPilot: ${targetSummary ? targetSummary + ". " : ""}${skillNote} ${scanNote}${remoteDirNote}`,
+            "Open Panel"
+          )
+          .then((c) => {
+            if (c) void vscode.commands.executeCommand("ftpilotPanel.focus");
+          });
+      } finally {
+        setupRunning = false;
+      }
     })
   );
 
