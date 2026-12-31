@@ -2,7 +2,7 @@
   "name": "ftpilot",
   "displayName": "FTPilot",
   "description": "Build and FTP-deploy a git 'deploy' branch to multiple cPanel domains/subdomains, one click.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "IshanKulkarni",
   "license": "MIT",
   "repository": {
