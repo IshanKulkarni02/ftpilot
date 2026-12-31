@@ -5,8 +5,8 @@ import { loadConfig, manifestPath, updateTargetLocalDir, DeployTarget, DeployCon
 import { getCredentials } from "./secrets";
 import { ensureAuthorized } from "./auth";
 import { getCurrentBranch, checkoutBranch, getShortCommit } from "./git";
-import { runBuild, validateEnvSecrets, BuildError, LogSink } from "./build";
-import { loadManifest, saveManifest, hashFiles, diffTarget, walkDir, globMatcher, Manifest } from "./manifest";
+import { canOverlap, runBuild, validateEnvSecrets, BuildError, LogSink } from "./build";
+import { loadManifest, saveManifest, ManifestProgress, hashFiles, diffTarget, walkDir, globMatcher, Manifest } from "./manifest";
 import { DeployState, DeployTracker, TargetProgress } from "./progress";
 import { AdaptivePool, CancelledError, Job } from "./parallel";
 import { checkHealth } from "./health";
@@ -107,6 +107,23 @@ function sampleEverySecond(tracker: DeployTracker): () => void {
   take();
   const timer = setInterval(take, 1000);
   return () => { clearInterval(timer); take(); m.endPhase(); };
+}
+
+/** Creates folders over all the pool's connections, parents before children. */
+async function makeFolders(pool: AdaptivePool, dirs: string[], log: LogSink, say: (m: string) => void): Promise<void> {
+  const levels = ftpClient.folderLevels(dirs);
+  const total = levels.reduce((n, l) => n + l.length, 0);
+  if (!total) return;
+  log.appendLine(`Preparing ${total} folder(s) on the server...`);
+  let made = 0;
+  for (const level of levels) {
+    await pool.run(level.map((dir): Job => ({
+      label: dir,
+      bytes: 0,
+      attempts: 0,
+      run: async (c) => { await ftpClient.makeDir(c, dir); say(`Preparing folders: ${++made} / ${total}`); },
+    })));
+  }
 }
 
 /** Mirrors pool stats into the progress state once a second; returns a stop function. */
@@ -315,6 +332,11 @@ async function runDeployInner(
       const exclude = globMatcher(config.exclude ?? DEFAULT_EXCLUDE);
       token.onCancellationRequested(() => { cancelRequested = true; });
       const stopSampling = sampleEverySecond(tracker);
+      let progress: ManifestProgress | undefined;
+      const builds: Promise<void>[] = [];
+      let stopBuilds = false;
+      let building: string | undefined;
+      let transferring = false;
 
       type Plan = { target: DeployTarget; localDir: string; tp: TargetProgress; all: string[]; toUpload: string[]; toRemove: string[] };
 
@@ -366,15 +388,16 @@ async function runDeployInner(
         say("Checking settings…");
         await validateEnvSecrets(context, workspaceRoot, config.targets);
 
-        // 2. Build each target. If the output folder is missing afterwards, fall back to
-        // whichever folder the build just created/touched and persist the fix.
-        tracker.update((st) => { st.phase = "building"; });
-        for (const target of config.targets) {
+        // 2. Build targets one after another. If the output folder is missing afterwards, fall
+        // back to whichever folder the build just created/touched and persist the fix.
+        const buildTarget = async (target: DeployTarget): Promise<void> => {
           if (cancelRequested) throw new CancelledError();
+          if (stopBuilds) return;
           const tp = tracker.target(target.name)!;
-          tracker.update((st) => { st.currentTarget = target.name; st.lastLine = undefined; tp.status = "building"; });
-          say(`Building ${target.name}…`);
-          m.phase("build", target.name);
+          building = target.name;
+          tracker.update((st) => { st.lastLine = undefined; tp.status = "building"; });
+          if (!transferring) showBuilding();
+          const endBuild = m.span("build", target.name);
           log.appendLine(`\n=== Building: ${target.name} ===`);
           const buildCwd = target.cwd ? path.join(workspaceRoot, target.cwd) : workspaceRoot;
           const before = target.buildCommand ? snapshotTopLevelDirs(buildCwd) : undefined;
@@ -408,20 +431,28 @@ async function runDeployInner(
             tp.localDir = correctedLocalDir;
             updateTargetLocalDir(workspaceRoot, target.name, correctedLocalDir);
           }
+          endBuild();
+          building = undefined;
           tracker.update(() => { tp.buildMs = Date.now() - t0; tp.status = "built"; });
-        }
+        };
+        // The panel shows one activity at a time; an upload in progress wins over a build.
+        const showBuilding = () => {
+          if (!building) return;
+          const name = building;
+          tracker.update((st) => { st.phase = "building"; st.currentTarget = name; });
+          say(`Building ${name}…`);
+        };
 
-        // 3. Hash build output and work out exactly what each target will upload/remove,
-        // so the progress bar has a real total before the first byte goes out.
-        tracker.update((st) => { st.phase = "comparing"; st.currentTarget = undefined; st.lastLine = undefined; });
-        say("Comparing files…");
-        m.phase("compare");
+        // 3. Hash build output and work out exactly what a target will upload/remove.
         const newManifest: Manifest = {};
         const mPath = manifestPath(workspaceRoot);
         const oldManifest = options.forceFull ? {} : loadManifest(mPath);
         let excludedCount = 0;
         const sizes = new Map<string, number>(); // absolute path -> bytes, reused by upload jobs
-        const plans = config.targets.map((target) => {
+        const planTarget = (target: DeployTarget): Plan => {
+          tracker.update((st) => { st.phase = "comparing"; st.currentTarget = undefined; });
+          say("Comparing files…");
+          m.phase("compare", target.name);
           const localDir = path.join(workspaceRoot, target.localDir);
           // One walk per target: exclusion count, hashes and sizes all come from it.
           const everything = walkDir(localDir);
@@ -441,118 +472,126 @@ async function runDeployInner(
           tp.changedFiles = diff.toUpload.filter((rel) => `${target.name}/${rel}` in oldManifest);
           tp.newCount = tp.newFiles.length;
           tp.changedCount = tp.changedFiles.length;
+          tracker.update((st) => {
+            st.totalOps += diff.toUpload.length + diff.toRemove.length;
+            st.totalBytes += diff.toUpload.reduce((b, rel) => b + (sizes.get(path.join(localDir, rel)) ?? 0), 0);
+            st.maxConnections = maxConnections;
+          });
+          m.endPhase();
           return { target, localDir, tp, all, ...diff };
-        });
-        if (excludedCount) log.appendLine(`Skipping ${excludedCount} file(s) matching exclude patterns: ${(config.exclude ?? DEFAULT_EXCLUDE).join(", ")}`);
-        tracker.update((st) => {
-          st.totalOps = plans.reduce((n, p) => n + p.toUpload.length + p.toRemove.length, 0);
-          st.totalBytes = plans.reduce((n, p) => n + p.toUpload.reduce((b, rel) => b + (sizes.get(path.join(p.localDir, rel)) ?? 0), 0), 0);
-          st.maxConnections = maxConnections;
-        });
+        };
+        const logExcluded = () => { if (excludedCount) log.appendLine(`Skipping ${excludedCount} file(s) matching exclude patterns: ${(config.exclude ?? DEFAULT_EXCLUDE).join(", ")}`); };
 
         if (options.dryRun) {
-          return await finishPreview(plans);
+          for (const target of config.targets) await buildTarget(target);
+          const previews = config.targets.map(planTarget);
+          logExcluded();
+          return await finishPreview(previews);
         }
 
-        // 4a. Rollback snapshot: download the server's current copy of everything this deploy
-        // will overwrite or delete (files that don't exist yet are recorded as "created").
-        // If this fails, nothing has been uploaded yet, so the deploy stops safely.
-        if (config.rollbackSnapshots !== false && s.totalOps > 0) {
-          const info: RollbackInfo = {
-            id: runId(), createdAt: Date.now(), project: s.project, branch: s.branch, commit: s.commit, host: s.host, complete: false,
-            targets: plans.map((p) => ({
-              id: p.target.id ?? p.target.name, name: p.target.name, remoteDir: p.target.remoteDir, restartFile: p.target.restartFile,
-              ftpUser: p.target.ftpUser, healthUrl: p.target.healthUrl, healthExpect: p.target.healthExpect, restore: [], created: [],
-            })),
-          };
-          beginSnapshot(workspaceRoot, info);
-          tracker.update((st) => { st.phase = "snapshot"; st.snapTotal = st.totalOps; st.snapDone = 0; });
-          log.appendLine(`\n=== Saving rollback copy (${s.totalOps} file(s)) ===`);
+        // 4a. Rollback snapshot: before a target uploads, download the server's current copy of
+        // everything it will overwrite or delete (files that don't exist yet are recorded as
+        // "created"). If this fails, that target hasn't been touched, so the deploy stops safely.
+        let info: RollbackInfo | undefined;
+        const snapshotTarget = async ({ target, toUpload, toRemove }: Plan, i: number): Promise<void> => {
+          const ops = toUpload.length + toRemove.length;
+          if (config.rollbackSnapshots === false || !ops) return;
+          if (!info) {
+            info = {
+              id: runId(), createdAt: Date.now(), project: s.project, branch: s.branch, commit: s.commit, host: s.host, complete: false,
+              targets: config.targets.map((t) => ({
+                id: t.id ?? t.name, name: t.name, remoteDir: t.remoteDir, restartFile: t.restartFile,
+                ftpUser: t.ftpUser, healthUrl: t.healthUrl, healthExpect: t.healthExpect, restore: [], created: [],
+              })),
+            };
+            beginSnapshot(workspaceRoot, info);
+          }
+          const snap = info;
+          const rt = snap.targets[i];
+          tracker.update((st) => { st.phase = "snapshot"; st.snapTotal = (st.snapTotal ?? 0) + ops; st.snapDone ??= 0; });
+          log.appendLine(`\n=== Saving rollback copy: ${target.name} (${ops} file(s)) ===`);
           try {
-            for (const [i, { target, toUpload, toRemove }] of plans.entries()) {
-              if (cancelRequested) throw new CancelledError();
-              const rt = info.targets[i];
-              const removing = new Set(toRemove);
-              tracker.update((st) => { st.currentTarget = target.name; });
-              m.phase("snapshot", target.name);
-              const { pool } = await openPool(context, workspaceRoot, config, target, pools, tracker, log, say);
-              const stopTracking = trackPool(pool, tracker);
-              try {
-                // One directory listing tells us which files exist, so files that are new on the
-                // server cost nothing here (instead of a failed download + size check each).
-                const remoteFiles = await pool.withClient((c) => ftpClient.listRemoteFiles(c, target.remoteDir));
-                const candidates = [...toUpload, ...toRemove];
-                for (const rel of candidates) {
-                  if (!remoteFiles.has(rel) && !removing.has(rel)) rt.created.push(rel);
-                }
-                const existing = candidates.filter((rel) => remoteFiles.has(rel));
-                // New files need no copy: shrink the snapshot total rather than counting them as done
-                // (which would show as a fake throughput spike).
-                tracker.update((st) => { st.snapTotal = (st.snapTotal ?? 0) - (candidates.length - existing.length); });
-                log.appendLine(`[${target.name}] ${existing.length} file(s) exist on the server and will be copied; ${candidates.length - existing.length} are new.`);
-                await pool.run(existing.map((rel): Job => {
-                  const snapJob: Job = {
-                    label: `rollback copy of ${rel}`,
-                    bytes: 0,
-                    attempts: 0,
-                    meta: { kind: "snapshot", target: target.name, rel },
-                    run: async (c) => {
-                      const dest = savedFile(workspaceRoot, info.id, rt.id, rel);
-                      fs.mkdirSync(path.dirname(dest), { recursive: true });
-                      try {
-                        await c.downloadTo(dest, ftpClient.remoteJoin(target.remoteDir, rel));
-                        rt.restore.push(rel);
-                        snapJob.bytes = fileSize(dest);
-                      } catch (err) {
-                        if ((err as { code?: unknown }).code !== 550) throw err;
-                        fs.rmSync(dest, { force: true });
-                        // 550 means "not found" *or* "not allowed". Only a confirmed-missing file may be
-                        // recorded as created, because rolling back deletes created files.
-                        const remote = ftpClient.remoteJoin(target.remoteDir, rel);
-                        let exists: boolean;
-                        try {
-                          await c.size(remote);
-                          exists = true;
-                        } catch (sizeErr) {
-                          if ((sizeErr as { code?: unknown }).code !== 550) {
-                            throw new Error(`can't tell whether ${rel} already exists on the server (${(err as Error).message.trim()})`);
-                          }
-                          exists = false;
-                        }
-                        if (exists) throw new Error(`${rel} exists on the server but couldn't be downloaded (${(err as Error).message.trim()})`);
-                        if (!removing.has(rel)) rt.created.push(rel);
-                      }
-                      tracker.update((st) => { st.snapDone = (st.snapDone ?? 0) + 1; st.currentFile = rel; });
-                      say(`Saving rollback copy: ${s.snapDone} / ${s.snapTotal}`);
-                    },
-                  };
-                  return snapJob;
-                }));
-              } finally {
-                stopTracking();
+            if (cancelRequested) throw new CancelledError();
+            const removing = new Set(toRemove);
+            tracker.update((st) => { st.currentTarget = target.name; });
+            m.phase("snapshot", target.name);
+            const { pool } = await openPool(context, workspaceRoot, config, target, pools, tracker, log, say);
+            const stopTracking = trackPool(pool, tracker);
+            try {
+              // One directory listing tells us which files exist, so files that are new on the
+              // server cost nothing here (instead of a failed download + size check each).
+              const remoteFiles = await pool.withClient((c) => ftpClient.listRemoteFiles(c, target.remoteDir));
+              const candidates = [...toUpload, ...toRemove];
+              for (const rel of candidates) {
+                if (!remoteFiles.has(rel) && !removing.has(rel)) rt.created.push(rel);
               }
+              const existing = candidates.filter((rel) => remoteFiles.has(rel));
+              // New files need no copy: shrink the snapshot total rather than counting them as done
+              // (which would show as a fake throughput spike).
+              tracker.update((st) => { st.snapTotal = (st.snapTotal ?? 0) - (candidates.length - existing.length); });
+              log.appendLine(`[${target.name}] ${existing.length} file(s) exist on the server and will be copied; ${candidates.length - existing.length} are new.`);
+              await pool.run(existing.map((rel): Job => {
+                const snapJob: Job = {
+                  label: `rollback copy of ${rel}`,
+                  bytes: 0,
+                  attempts: 0,
+                  meta: { kind: "snapshot", target: target.name, rel },
+                  run: async (c) => {
+                    const dest = savedFile(workspaceRoot, snap.id, rt.id, rel);
+                    fs.mkdirSync(path.dirname(dest), { recursive: true });
+                    try {
+                      await c.downloadTo(dest, ftpClient.remoteJoin(target.remoteDir, rel));
+                      rt.restore.push(rel);
+                      snapJob.bytes = fileSize(dest);
+                    } catch (err) {
+                      if ((err as { code?: unknown }).code !== 550) throw err;
+                      fs.rmSync(dest, { force: true });
+                      // 550 means "not found" *or* "not allowed". Only a confirmed-missing file may be
+                      // recorded as created, because rolling back deletes created files.
+                      const remote = ftpClient.remoteJoin(target.remoteDir, rel);
+                      let exists: boolean;
+                      try {
+                        await c.size(remote);
+                        exists = true;
+                      } catch (sizeErr) {
+                        if ((sizeErr as { code?: unknown }).code !== 550) {
+                          throw new Error(`can't tell whether ${rel} already exists on the server (${(err as Error).message.trim()})`);
+                        }
+                        exists = false;
+                      }
+                      if (exists) throw new Error(`${rel} exists on the server but couldn't be downloaded (${(err as Error).message.trim()})`);
+                      if (!removing.has(rel)) rt.created.push(rel);
+                    }
+                    tracker.update((st) => { st.snapDone = (st.snapDone ?? 0) + 1; st.currentFile = rel; });
+                    say(`Saving rollback copy: ${s.snapDone} / ${s.snapTotal}`);
+                  },
+                };
+                return snapJob;
+              }));
+            } finally {
+              stopTracking();
             }
           } catch (err) {
-            fs.rmSync(snapshotDir(workspaceRoot, info.id), { recursive: true, force: true });
+            // An earlier target's finished copy stays valid (rollback.json on disk lists only
+            // finished targets); with none, the whole snapshot goes.
+            if (!snap.complete) fs.rmSync(snapshotDir(workspaceRoot, snap.id), { recursive: true, force: true });
             if (err instanceof CancelledError) throw err;
-            throw new Error(`Couldn't save the rollback copy, so nothing was uploaded: ${(err as Error).message}. Turn off rollback snapshots in the configuration to deploy without one.`);
+            throw new Error(`Couldn't save the rollback copy, so nothing was uploaded for ${target.name}: ${(err as Error).message}. Turn off rollback snapshots in the configuration to deploy without one.`);
           }
-          info.complete = true;
-          saveSnapshot(workspaceRoot, info);
+          snap.complete = true;
+          saveSnapshot(workspaceRoot, snap);
           pruneSnapshots(workspaceRoot);
-          tracker.update((st) => { st.rollbackId = info.id; });
-          const saved = info.targets.reduce((n, t) => n + t.restore.length, 0);
-          const created = info.targets.reduce((n, t) => n + t.created.length, 0);
-          log.appendLine(`Rollback copy saved: ${saved} existing file(s); ${created} file(s) will be new.`);
-        }
+          tracker.update((st) => { st.rollbackId = snap.id; });
+          log.appendLine(`Rollback copy saved: ${rt.restore.length} existing file(s); ${rt.created.length} file(s) will be new.`);
+        };
 
         // 4. Upload over an adaptive pool of connections: folders first (so parallel
         // connections never race to create one), then assets, then HTML last so pages only
         // ever reference assets that are already on the server, then deletions.
-        tracker.update((st) => { st.phase = "uploading"; });
-        for (const { target, localDir, tp, toUpload, toRemove } of plans) {
+        const confirmed = progress = new ManifestProgress(mPath, newManifest);
+        const uploadTarget = async ({ target, localDir, tp, toUpload, toRemove }: Plan): Promise<void> => {
           if (cancelRequested) throw new CancelledError();
-          tracker.update((st) => { st.currentTarget = target.name; st.currentFile = undefined; tp.status = "uploading"; });
+          tracker.update((st) => { st.phase = "uploading"; st.currentTarget = target.name; st.currentFile = undefined; tp.status = "uploading"; });
           m.phase("upload", target.name);
           const { pool } = await openPool(context, workspaceRoot, config, target, pools, tracker, log, say);
           const stopTracking = trackPool(pool, tracker);
@@ -562,11 +601,9 @@ async function runDeployInner(
           try {
             if (!toUpload.length && !toRemove.length) say(`${target.name}: nothing changed`);
 
+            confirmed.start(target.name, toUpload, toRemove, !!target.restartFile);
             const dirs = [...new Set(toUpload.map((rel) => path.posix.dirname(ftpClient.remoteJoin(target.remoteDir, rel))))].sort();
-            if (dirs.length) {
-              say(`Preparing ${dirs.length} folder(s) on the server…`);
-              await pool.withClient((c) => ftpClient.ensureDirs(c, dirs));
-            }
+            await makeFolders(pool, dirs, log, say);
 
             const uploadJob = (rel: string): Job => {
               const bytes = sizes.get(path.join(localDir, rel)) ?? 0;
@@ -578,6 +615,7 @@ async function runDeployInner(
                 run: async (c) => {
                   await c.uploadFrom(path.join(localDir, rel), ftpClient.remoteJoin(target.remoteDir, rel));
                   log.appendLine(`  + ${rel}`);
+                  confirmed.uploaded(target.name, rel);
                   tracker.update((st) => { tp.uploaded++; tp.uploadedFiles.push(rel); st.doneOps++; st.doneBytes = (st.doneBytes ?? 0) + bytes; st.currentFile = rel; });
                   say(`Uploading ${target.name}: ${tp.uploaded} / ${tp.toUpload}`);
                 },
@@ -593,6 +631,7 @@ async function runDeployInner(
               meta: { kind: "remove", target: target.name, rel },
               run: async (c) => {
                 await ftpClient.removeOne(c, target.remoteDir, rel);
+                confirmed.removed(target.name, rel);
                 log.appendLine(`  - ${rel}`);
                 tracker.update((st) => { tp.removed++; tp.removedFiles.push(rel); st.doneOps++; st.currentFile = rel; });
                 say(`Cleaning up ${target.name}: ${tp.removed} / ${tp.toRemove}`);
@@ -607,11 +646,34 @@ async function runDeployInner(
               await pool.withClient((c) => ftpClient.touchRestartFile(c, target.restartFile!));
               tp.restarted = true;
             }
+            confirmed.finish(target.name);
           } finally {
             stopTracking();
           }
+          m.endPhase();
           tracker.update(() => { tp.uploadMs = Date.now() - t0; tp.status = "done"; });
+        };
+
+        // Each target uploads as soon as it is built, while the next one builds.
+        let previous: Promise<void> = Promise.resolve();
+        for (const target of config.targets) {
+          previous = previous.then(() => buildTarget(target));
+          previous.catch(() => undefined); // reported when its turn comes below
+          builds.push(previous);
         }
+        if (!canOverlap(config.targets)) await previous;
+        const plans: Plan[] = [];
+        for (const [i, target] of config.targets.entries()) {
+          await builds[i];
+          transferring = true;
+          const plan = planTarget(target);
+          plans.push(plan);
+          await snapshotTarget(plan, i);
+          await uploadTarget(plan);
+          transferring = false;
+          showBuilding();
+        }
+        logExcluded();
 
         // 5. Health checks: after every target is up (the frontend may call the API), fetch each
         // target's URL. A just-restarted Passenger app can take a few seconds, hence retries.
@@ -666,10 +728,19 @@ async function runDeployInner(
         });
         return { ok: true, message };
       } catch (err) {
-        const cancelled = err instanceof CancelledError;
-        const message = (err as Error).message;
-        const detail = err instanceof BuildError ? err.detail : undefined;
+        // A build may still be running beside the failed upload; the next deploy must not meet it.
+        stopBuilds = true;
+        killBuild?.();
+        await Promise.allSettled(builds);
+        const cancelled = cancelRequested || err instanceof CancelledError;
+        const message = cancelled ? "Cancelled by user." : (err as Error).message;
+        const detail = !cancelled && err instanceof BuildError ? err.detail : undefined;
         log.appendLine(`\nERROR: ${message}`);
+        try {
+          progress?.save(); // the next deploy continues from here
+        } catch (saveErr) {
+          log.appendLine(`Couldn't save upload progress: ${(saveErr as Error).message}`);
+        }
         // A partial deploy still changed the server, so it's the one a rollback must undo next.
         if (s.doneOps > 0) recordDeploy(workspaceRoot, s.rollbackId ?? null);
         // Build failures already have their output above; a stack trace only helps for FTPilot/FTP errors.
@@ -681,10 +752,11 @@ async function runDeployInner(
           st.cancelled = cancelled;
           const current = st.targets.find((t) => t.name === st.currentTarget && t.status !== "done");
           if (current) current.status = "failed";
+          for (const t of st.targets) if (t.status === "building") t.status = "pending"; // stopped, not broken
         });
         finish(workspaceRoot, tracker, logLines);
         const show = cancelled ? vscode.window.showWarningMessage : vscode.window.showErrorMessage;
-        void show(cancelled ? "FTPilot: deploy cancelled. Files already uploaded stay; the next deploy re-sends anything unconfirmed." : `FTPilot failed: ${message}`, "Open Report", "Show Output").then((c) => {
+        void show(cancelled ? "FTPilot: deploy cancelled. Files already uploaded stay; the next deploy sends only what is missing or changed." : `FTPilot failed: ${message}`, "Open Report", "Show Output").then((c) => {
           if (c === "Open Report") void vscode.env.openExternal(vscode.Uri.file(s.reportPath!));
           if (c === "Show Output") output.show(true);
         });
@@ -744,11 +816,25 @@ export async function runRollback(
     void vscode.window.showErrorMessage(`FTPilot: ${problem}`);
     return { ok: false, message: problem! };
   }
+  const config = loadConfig(workspaceRoot, false);
+  // The copy holds one server's files. If the settings now point elsewhere, restoring would
+  // overwrite and delete files on a server this deploy never touched.
+  const savedFrom = info.host.replace(/ \(.*\)$/, "");
+  const connectedTo = `${config.host}:${config.port}`;
+  if (savedFrom.toLowerCase() !== connectedTo.toLowerCase()) {
+    const go = "Same Server, Roll Back";
+    const choice = await vscode.window.showWarningMessage(
+      `FTPilot: this rollback copy came from ${savedFrom}, but the settings now point to ${connectedTo}.`,
+      { modal: true, detail: "Continue only if both addresses are the same server. Otherwise this would overwrite or delete the wrong server's files." },
+      go
+    );
+    if (choice !== go) return { ok: false, message: "Rollback stopped: the server address has changed since that deploy." };
+    if (running) return { ok: false, message: "Already running." }; // one may have started while the question was open
+  }
 
   running = true;
   cancelRequested = false;
   try {
-    const config = loadConfig(workspaceRoot, false);
     const tracker = new DeployTracker(
       {
         kind: "rollback",
@@ -800,7 +886,7 @@ export async function runRollback(
             try {
               log.appendLine(`\n=== Restoring ${rt.name}: ${rt.restore.length} file(s) back, ${rt.created.length} to delete ===`);
               const dirs = [...new Set(rt.restore.map((rel) => path.posix.dirname(ftpClient.remoteJoin(rt.remoteDir, rel))))].sort();
-              if (dirs.length) await pool.withClient((c) => ftpClient.ensureDirs(c, dirs));
+              await makeFolders(pool, dirs, log, say);
               await pool.run(rt.restore.map((rel): Job => ({
                 label: rel, bytes: fileSize(savedFile(workspaceRoot, info.id, rt.id, rel)), attempts: 0,
                 meta: { kind: "restore", target: rt.name, rel },

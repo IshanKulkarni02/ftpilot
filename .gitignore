@@ -5,3 +5,5 @@ out/
 
 # per-workspace deploy manifests should not be committed (local upload state)
 .ftbdeploy/manifest.json
+.dbhelm/run/
+.dbhelm/logbook.jsonl

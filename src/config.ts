@@ -85,6 +85,20 @@ export function remoteTreePath(workspaceRoot: string): string {
   return path.join(configDir(workspaceRoot), "remote-tree.json");
 }
 
+/**
+ * A coding agent (no VS Code command access) creates this file to ask the running extension to
+ * scan the server, since "FTPilot: Scan Server Folder Structure" is otherwise Command-Palette-only.
+ * The extension deletes it once picked up and reports outcome via `scanResultPath`.
+ */
+export function scanRequestPath(workspaceRoot: string): string {
+  return path.join(configDir(workspaceRoot), "scan-request.json");
+}
+
+/** Outcome of the most recent scan-request.json, written by the extension for the requesting agent to poll. */
+export function scanResultPath(workspaceRoot: string): string {
+  return path.join(configDir(workspaceRoot), "scan-result.json");
+}
+
 /** Appends a `.gitignore` entry (relative to workspaceRoot, posix-style) if it isn't already there. Used for generated, per-machine or live-server-derived files that shouldn't be committed. */
 export function ensureGitignored(workspaceRoot: string, entry: string): void {
   const gitignorePath = path.join(workspaceRoot, ".gitignore");

@@ -56,6 +56,19 @@ export async function validateEnvSecrets(
   }
 }
 
+/**
+ * Whether earlier targets can upload while later ones still build: no later build may be able
+ * to touch an earlier target's output (shared project folder, or one output inside another).
+ */
+export function canOverlap(targets: Pick<DeployTarget, "cwd" | "localDir" | "buildCommand">[]): boolean {
+  const norm = (p?: string) => path.posix.normalize((p || ".").replace(/\\/g, "/")).replace(/\/+$/, "") || ".";
+  const inside = (child: string, parent: string) => parent === "." || child === parent || child.startsWith(`${parent}/`);
+  return targets.every((later, i) => !later.buildCommand || targets.slice(0, i).every((earlier) => {
+    const out = norm(earlier.localDir);
+    return !inside(out, norm(later.cwd)) && !inside(out, norm(later.localDir)) && !inside(norm(later.localDir), out);
+  }));
+}
+
 /** Where build output goes: the Output channel, optionally teed into a log file buffer. */
 export type LogSink = Pick<vscode.OutputChannel, "append" | "appendLine">;
 

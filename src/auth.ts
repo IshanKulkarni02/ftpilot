@@ -283,11 +283,16 @@ export async function maybeShowFirstRunPrompt(context: vscode.ExtensionContext):
  * env value, or that connects/uploads/deletes on the server. Returns true only after a fresh
  * OS biometric success or a correct app password (or if requireAuth is off, or the last
  * success is still within the configured timeout window).
+ *
+ * `force` skips the timeout shortcut and always prompts (unless requireAuth is off entirely).
+ * Use it for actions that aren't initiated by a human at the keyboard — e.g. a scan triggered
+ * by a `scan-request.json` file — so a background trigger can't ride a still-open timeout
+ * window to use the saved credentials without a fresh check.
  */
-export async function ensureAuthorized(context: vscode.ExtensionContext, reason: string): Promise<boolean> {
+export async function ensureAuthorized(context: vscode.ExtensionContext, reason: string, force = false): Promise<boolean> {
   const { require, method, timeoutMinutes } = configuredAuth();
   if (!require) return true;
-  if (withinTimeout(timeoutMinutes)) return true;
+  if (!force && withinTimeout(timeoutMinutes)) return true;
 
   let ok = false;
   if (method === "auto") {

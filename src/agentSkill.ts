@@ -133,8 +133,18 @@ expected \u2014 don't invent a value for it outside step 9.
 7. **Validate the JSON** (it must stay hand-editable and diffable) and save.
 
 8. **Check for \`.ftbdeploy/remote-tree.json\`** (written by
-   \`FTPilot: Scan Server Folder Structure\`, not by you). If it's missing, skip
-   to step 10 \u2014 \`remoteDir\` stays the user's job. Its shape:
+   \`FTPilot: Scan Server Folder Structure\`, not by you). If it's missing and a
+   host is already set in \`.ftbdeploy/config.json\`, you can request a scan
+   yourself \u2014 create \`.ftbdeploy/scan-request.json\` (any content, e.g. \`{}\`)
+   and poll \`.ftbdeploy/scan-result.json\` for a few seconds until it appears
+   (FTPilot must be running with this workspace open; it prompts the user for
+   Touch ID / Windows Hello / the app password before touching the server, same
+   as any other credentialed action, then deletes the request file and writes
+   the result). \`{"status":"done", ...}\` means \`remote-tree.json\` is now
+   ready to read; \`{"status":"error","error":"..."}\` explains what to tell the
+   user instead (no host set, no saved login, auth declined, connection
+   failed). If no host is set yet, or the scan errors, skip to step 10 \u2014
+   \`remoteDir\` stays the user's job. Once you have it, its shape:
    \`\`\`json
    {
      "scannedAt": "2026-...",
@@ -174,9 +184,14 @@ expected \u2014 don't invent a value for it outside step 9.
 - \`.ftbdeploy/config.json\` is meant to be committed (no secrets in it) \u2014
   don't gitignore it.
 - \`.ftbdeploy/manifest.json\` and \`.ftbdeploy/remote-tree.json\` are
-  generated, per-machine/point-in-time files (gitignored) \u2014 never create or
-  hand-edit either; the latter only ever comes from
-  \`FTPilot: Scan Server Folder Structure\`.
+  generated, per-machine/point-in-time files (gitignored) \u2014 never hand-edit
+  either; \`remote-tree.json\` only ever comes from \`FTPilot: Scan Server Folder
+  Structure\`, which you can trigger indirectly per step 8.
+- \`.ftbdeploy/scan-request.json\` and \`.ftbdeploy/scan-result.json\` (also
+  gitignored) are the request/response files for step 8 \u2014 the only FTPilot
+  action a coding agent can invoke without the user opening the Command
+  Palette. Every other action (deploy, rollback, setting credentials, editing
+  \`config.json\`'s \`secure\`/\`uploadMode\`/etc.) is still the user's to run.
 - This file (and \`.ftbdeploy/AGENTS.md\`, its plain-markdown twin for
   non-Claude agents) is written by FTPilot's "Set up AI agent skill" action
   and is meant to be committed, so every contributor's coding agent \u2014 and

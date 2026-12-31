@@ -50,6 +50,13 @@ export class Metrics {
     this.phases.push(this.open);
   }
 
+  /** A phase that runs alongside others (a build while another target uploads); call the result to end it. */
+  span(name: PhaseRec["name"], target?: string): () => void {
+    const rec: PhaseRec = { name, target, start: this.now() };
+    this.phases.push(rec);
+    return () => { rec.end = this.now(); };
+  }
+
   endPhase(): void {
     if (this.open && this.open.end === undefined) this.open.end = this.now();
     this.open = undefined;

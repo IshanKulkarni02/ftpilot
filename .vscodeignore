@@ -4,3 +4,7 @@ src/**
 tsconfig.json
 **/*.map
 scripts/**
+docs/**
+.github/**
+.claude/**
+*.vsix
