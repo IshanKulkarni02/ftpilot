@@ -128,6 +128,9 @@ that evidence. `host`/`port`/credentials are still entirely your job.
 
 - Incremental mode only ever deletes remote files that FTPilot itself uploaded in a previous deploy (tracked in `.ftbdeploy/manifest.json`, which is gitignored). It never wipes or clears a remote directory, so other projects/subdomains on the same cPanel account are never touched.
 - Full mode overwrites files but also never deletes anything remote automatically.
+- Each target uploads as soon as it is built, while the next one builds. If a later build fails, the targets before it are already live; with rollback copies on, that deploy can still be rolled back. Targets whose builds could touch each other's output wait for all builds first.
+- A deploy that is cancelled, fails or is cut off continues where it stopped next time: only files that are missing or changed are sent.
+- Rolling back asks first if the server address has changed since that deploy, so one server's files never land on another by accident.
 - Setup files that include passwords are always AES-256-GCM encrypted with a scrypt-derived key, and are gitignored automatically if saved inside the repo. A config-only setup file contains no secrets at all.
 
 ## Development

@@ -16,7 +16,70 @@ export function loadManifest(manifestFile: string): Manifest {
 
 export function saveManifest(manifestFile: string, manifest: Manifest): void {
   fs.mkdirSync(path.dirname(manifestFile), { recursive: true });
-  fs.writeFileSync(manifestFile, JSON.stringify(manifest, null, 2), "utf8");
+  // Written beside it, then swapped in: closing VS Code mid-write must not leave half a file.
+  const tmp = `${manifestFile}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2), "utf8");
+  fs.renameSync(tmp, manifestFile);
+}
+
+/**
+ * Keeps the manifest true while a deploy runs, so one that is cancelled, fails or is cut off
+ * by closing VS Code continues where it stopped instead of sending everything again.
+ */
+export class ManifestProgress {
+  private readonly onServer: Manifest;
+  private readonly held = new Map<string, string>(); // target -> its one file held back
+  private lastSave = 0;
+
+  constructor(private readonly file: string, private readonly next: Manifest, private readonly saveEveryMs = 2000) {
+    this.onServer = loadManifest(file);
+  }
+
+  /**
+   * Call before a target's first transfer. Files about to be sent are forgotten first: if one is
+   * cut off halfway, the server's copy matches neither version. With `needsRestart`, one file
+   * stays unconfirmed until finish(), so a deploy stopped before the app restarted has
+   * something left to do, and therefore restarts it.
+   */
+  start(target: string, toUpload: string[], toRemove: string[], needsRestart: boolean): void {
+    for (const rel of toUpload) delete this.onServer[`${target}/${rel}`];
+    const hold = toUpload[0] ?? toRemove[0];
+    if (needsRestart && hold !== undefined) this.held.set(target, hold);
+    this.save();
+  }
+
+  uploaded(target: string, rel: string): void {
+    if (this.held.get(target) === rel) return;
+    this.onServer[`${target}/${rel}`] = this.next[`${target}/${rel}`];
+    this.saveSoon();
+  }
+
+  removed(target: string, rel: string): void {
+    if (this.held.get(target) === rel) return;
+    delete this.onServer[`${target}/${rel}`];
+    this.saveSoon();
+  }
+
+  /** The target is fully uploaded and, if it needed one, restarted. */
+  finish(target: string): void {
+    const rel = this.held.get(target);
+    this.held.delete(target);
+    if (rel !== undefined) {
+      const key = `${target}/${rel}`;
+      if (key in this.next) this.onServer[key] = this.next[key];
+      else delete this.onServer[key];
+    }
+    this.save();
+  }
+
+  save(): void {
+    saveManifest(this.file, this.onServer);
+    this.lastSave = Date.now();
+  }
+
+  private saveSoon(): void {
+    if (Date.now() - this.lastSave >= this.saveEveryMs) this.save();
+  }
 }
 
 function hashFile(filePath: string): string {

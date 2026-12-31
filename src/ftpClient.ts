@@ -150,13 +150,29 @@ export async function listRemoteDirTree(client: ftp.Client, root: string, maxDep
   return dirs;
 }
 
-/** Creates each remote directory (and parents) once; call before parallel uploads so connections never race on MKD. */
-export async function ensureDirs(client: ftp.Client, dirs: string[]): Promise<void> {
-  const home = await client.pwd();
+/**
+ * Every folder needed for `dirs`, parents included, grouped by depth. Folders within one group
+ * can be created in any order (or at once) after the group before it exists.
+ */
+export function folderLevels(dirs: string[]): string[][] {
+  const levels: string[][] = [];
+  const seen = new Set<string>();
   for (const dir of dirs) {
-    await client.ensureDir(dir);
-    await client.cd(home);
+    const abs = dir.startsWith("/");
+    const parts = dir.split("/").filter((p) => p && p !== ".");
+    for (let i = 1; i <= parts.length; i++) {
+      const p = (abs ? "/" : "") + parts.slice(0, i).join("/");
+      if (seen.has(p)) continue;
+      seen.add(p);
+      (levels[i - 1] ??= []).push(p);
+    }
   }
+  return levels;
+}
+
+/** One command per folder. "Already exists" is normal; a real failure shows up when a file is sent there. */
+export async function makeDir(client: ftp.Client, dir: string): Promise<void> {
+  await client.sendIgnoringError(`MKD ${dir}`);
 }
 
 export async function removeOne(
